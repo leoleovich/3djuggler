@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/leoleovich/3djuggler/gcodefeeder"
 	"github.com/leoleovich/3djuggler/juggler"
 )
 
@@ -142,6 +143,50 @@ func TestInfoHandlerFieldNames(t *testing.T) {
 	// file_content must never be exposed over /info.
 	if _, ok := raw["file_content"]; ok {
 		t.Error("/info must not expose file_content")
+	}
+}
+
+// /info retains the last report between jobs. The MK3 boot banner gives us
+// firmware but not a model, so never pair it with an earlier model.
+func TestInfoHandlerReportsPrinter(t *testing.T) {
+	d := newTestDaemon(juggler.StatusWaitingJob)
+
+	info := func() map[string]any {
+		t.Helper()
+		var raw map[string]any
+		if err := json.Unmarshal(doRequest(d, "/info").Body.Bytes(), &raw); err != nil {
+			t.Fatalf("response is not valid JSON: %v", err)
+		}
+		return raw
+	}
+
+	for _, key := range []string{"printer_model", "printer_firmware"} {
+		if got, ok := info()[key]; ok {
+			t.Errorf("%s = %v before any print, want it absent", key, got)
+		}
+	}
+
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Model: "Prusa i3 MK3S", Firmware: "3.14.1"})
+	// The next print starts, and its printer has not answered yet.
+	d.setFeeder(nil)
+	d.rememberPrinter(gcodefeeder.PrinterInfo{})
+
+	if got := info()["printer_model"]; got != "Prusa i3 MK3S" {
+		t.Errorf("printer_model = %v, want Prusa i3 MK3S", got)
+	}
+	if got := info()["printer_firmware"]; got != "3.14.1" {
+		t.Errorf("printer_firmware = %v, want 3.14.1", got)
+	}
+
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Firmware: "3.14.1-8237_74a577bc0"})
+	if got := info(); got["printer_model"] != "Prusa i3 MK3S" || got["printer_firmware"] != "3.14.1" {
+		t.Errorf("boot banner displaced full identification: %v", got)
+	}
+
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Firmware: "3.13.3-7094"})
+	boot := info()
+	if _, ok := boot["printer_model"]; ok || boot["printer_firmware"] != "3.13.3-7094" {
+		t.Errorf("expected firmware only, got %v", boot)
 	}
 }
 

@@ -22,6 +22,9 @@ func TestJobJSONFieldNames(t *testing.T) {
 		Fetched:     time.Unix(1700000000, 0).UTC(),
 		Scheduled:   time.Unix(1700000600, 0).UTC(),
 		PrinterName: "North",
+
+		PrinterModel:    "Prusa i3 MK3S",
+		PrinterFirmware: "3.14.1",
 	}
 
 	b, err := json.Marshal(job)
@@ -34,7 +37,7 @@ func TestJobJSONFieldNames(t *testing.T) {
 		t.Fatalf("unmarshal error: %v", err)
 	}
 
-	want := []string{"id", "file_name", "owner", "status", "color", "progress", "fetched", "scheduled", "printer_name"}
+	want := []string{"id", "file_name", "owner", "status", "color", "progress", "fetched", "scheduled", "printer_name", "printer_model", "printer_firmware"}
 	for _, key := range want {
 		if _, ok := raw[key]; !ok {
 			t.Errorf("missing JSON key %q in %s", key, b)

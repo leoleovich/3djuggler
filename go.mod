@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	github.com/sirupsen/logrus v1.9.1
-	go.bug.st/serial v1.3.0
+	go.bug.st/serial v1.4.1
 )
 
 require (

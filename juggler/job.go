@@ -41,4 +41,7 @@ type Job struct {
 	Scheduled    time.Time          `json:"scheduled"`
 	FeederStatus gcodefeeder.Status `json:"-"`
 	PrinterName  string             `json:"printer_name"`
+	// The boot banner can report firmware without identifying the model.
+	PrinterModel    string `json:"printer_model,omitempty"`
+	PrinterFirmware string `json:"printer_firmware,omitempty"`
 }

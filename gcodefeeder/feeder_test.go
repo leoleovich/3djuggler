@@ -1045,3 +1045,128 @@ func TestNoCommandAfterContextCancelled(t *testing.T) {
 		}
 	}
 }
+
+// startReader runs the reader alone against a scripted printer and waits for
+// the handshake, so a test can see what the reader makes of single lines.
+func startReader(t *testing.T, boot ...string) (*Feeder, *fakePrinter) {
+	t.Helper()
+	shortenTimings(t)
+
+	printer := newFakePrinter(boot)
+	f := NewFeederWithPort(printer, strings.NewReader(""))
+	f.writer = bufio.NewWriter(printer)
+	f.reader = bufio.NewReader(printer)
+	t.Cleanup(f.Cancel)
+
+	go f.read(context.Background())
+	select {
+	case <-f.ready:
+	case <-time.After(testTimeout):
+		t.Fatal("the reader never saw the handshake")
+	}
+	return f, printer
+}
+
+// TestHandshakeGluedToBootOutput covers a printer that was already talking
+// when the port opened. Opening the port resets it, which cuts the current
+// line short and leaves "start" on the end of it. If the line is taken for
+// anything else, the print waits for a "start" that has already gone by.
+func TestHandshakeGluedToBootOutput(t *testing.T) {
+	shortenTimings(t)
+
+	for _, line := range []string{"MMU is Ofstart", "echstart", "okstart"} {
+		t.Run(line, func(t *testing.T) {
+			printer := newFakePrinter([]string{"echo: 3.14.1-8237_74a577bc0", line})
+			f := NewFeederWithPort(printer, strings.NewReader("G28\n"))
+			t.Cleanup(f.Cancel)
+
+			done := make(chan error, 1)
+			go func() { done <- f.Feed() }()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Feed() returned error: %v", err)
+				}
+			case <-time.After(testTimeout):
+				t.Fatal("Feed() never saw the handshake")
+			}
+		})
+	}
+}
+
+// TestBootOutputIsNotAPause covers lines that would pause a running print but
+// arrive before there is one.
+func TestBootOutputIsNotAPause(t *testing.T) {
+	for _, line := range []string{"MMU is Off", "echo:MMU2:Saving and parking", "fsensor: filament runout"} {
+		t.Run(line, func(t *testing.T) {
+			f, _ := startReader(t, line, "start")
+			if got := f.Status(); got != Ready {
+				t.Errorf("status = %v, want Ready", got)
+			}
+		})
+	}
+}
+
+func TestGluedResetIsNotAnAckOrPause(t *testing.T) {
+	for _, line := range []string{"okstart", "MMU is Ofstart"} {
+		t.Run(line, func(t *testing.T) {
+			f, p := startReader(t, "start")
+			mailbox := make(chan struct{})
+			f.sendMu.Lock()
+			f.pending = mailbox
+			f.sendMu.Unlock()
+			p.emit(line)
+			select {
+			case err := <-f.readErr:
+				if err.Error() != "printer reset during print" || f.Status() != Error {
+					t.Fatalf("error = %v, status = %v", err, f.Status())
+				}
+			case <-mailbox:
+				t.Fatal("reset acknowledged a command")
+			case <-time.After(testTimeout):
+				t.Fatal("reset did not stop the print")
+			}
+		})
+	}
+}
+
+// TestMMUPauseDetection separates the MMU holding up a print from the printer
+// merely mentioning it. A printer without an MMU says "MMU is Off".
+func TestMMUPauseDetection(t *testing.T) {
+	tests := []struct {
+		line string
+		want Status
+	}{
+		{"MMU is Off", Printing},
+		{"MMU is On", Printing},
+		{"MMU not responding - DISABLED", Printing},
+		{"Cap:PRUSA_MMU2:1", Printing},
+		{"fsensor_oq_meassure_start", FSensorBusy},
+		{"MMU => 'start'", MMUBusy},
+		{"echo:MMU2:Saving and parking", MMUBusy},
+	}
+	for _, tt := range tests {
+		t.Run(tt.line, func(t *testing.T) {
+			f, printer := startReader(t, "start")
+			f.setStatus(Printing)
+
+			// The "ok" behind the line says when the reader is done with it.
+			mailbox := make(chan struct{})
+			f.sendMu.Lock()
+			f.pending = mailbox
+			f.sendMu.Unlock()
+			printer.emit(tt.line)
+			printer.emit("ok")
+
+			select {
+			case <-mailbox:
+			case <-time.After(testTimeout):
+				t.Fatal("the reader stopped reading")
+			}
+			if got := f.Status(); got != tt.want {
+				t.Errorf("status = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

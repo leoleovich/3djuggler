@@ -94,10 +94,12 @@ func (j *FakeJuggler) pause() {
 
 func main() {
 	job := juggler.Job{
-		Status:      juggler.StatusWaitingJob,
-		Owner:       "user",
-		Filename:    "some_file.gcode",
-		PrinterName: "test printer",
+		Status:          juggler.StatusWaitingJob,
+		Owner:           "user",
+		Filename:        "some_file.gcode",
+		PrinterName:     "test printer",
+		PrinterModel:    "Prusa i3 MK3S",
+		PrinterFirmware: "3.14.1",
 	}
 	j := FakeJuggler{Job: &job}
 

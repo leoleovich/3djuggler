@@ -78,6 +78,23 @@ var progressRegexp = regexp.MustCompile(`^M73 P([0-9]+)`)
 // commentRegexp strips gcode comments, which start at the first ';'.
 var commentRegexp = regexp.MustCompile(";.*")
 
+// mmuIdleRegexp matches lines that mention the MMU without it holding up the
+// print. A printer that has no MMU says "MMU is Off".
+var mmuIdleRegexp = regexp.MustCompile(`DISABLED|MMU is (On|Off)`)
+
+// PrinterInfo holds only the fields the printer reported on this connection.
+type PrinterInfo struct {
+	Model    string
+	Firmware string
+}
+
+// The MK3 boot banner includes the build number, e.g. "echo: 3.13.3-7094".
+// A full identification line can also arrive if the job itself contains M115.
+var (
+	bootVersion       = regexp.MustCompile(`^echo:\s*([0-9]+\.[0-9]+\.[0-9]+(?:[-+][\w.+-]+)?)$`)
+	printerInfoRegexp = regexp.MustCompile(`^FIRMWARE_NAME:Prusa-Firmware(?:-Buddy)? ([0-9]+\.[0-9]+\.[0-9]+[\w.+-]*) .*MACHINE_TYPE:(.+?) EXTRUDER_COUNT:`)
+)
+
 // Feeder streams G-code to a single printer. It is safe to query from other
 // goroutines while Feed is running.
 type Feeder struct {
@@ -113,10 +130,11 @@ type Feeder struct {
 	// concurrently write the cooldown instructions.
 	sendMu sync.Mutex
 
-	// mu guards progress, status, cancelFunc and cancelled.
+	// mu guards progress, status, printer, cancelFunc and cancelled.
 	mu         sync.Mutex
 	progress   int
 	status     Status
+	printer    PrinterInfo
 	cancelFunc context.CancelFunc
 	cancelled  bool
 	// pending is the acknowledgement mailbox for the outstanding command, or
@@ -231,6 +249,32 @@ func (f *Feeder) Status() Status {
 	return f.status
 }
 
+// PrinterInfo returns the model and firmware version of the printer.
+func (f *Feeder) PrinterInfo() PrinterInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.printer
+}
+
+// readPrinterInfo observes a complete line without taking part in the command
+// handshake. Only trust a bare version echo at boot, not in a running job.
+func (f *Feeder) readPrinterInfo(line string, booting bool) {
+	var info PrinterInfo
+	if reported, ok := parseIdentification(line); ok {
+		info = reported
+	} else if booting {
+		if m := bootVersion.FindStringSubmatch(line); m != nil {
+			info.Firmware = m[1]
+		}
+	}
+	if info.Firmware == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.printer = info
+}
+
 func (f *Feeder) setStatus(s Status) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -295,31 +339,44 @@ func (f *Feeder) ack(_ context.Context) {
 // It is called once, at the end of the handshake, before any command is sent.
 // Everything buffered at that point is startup chatter by definition.
 func (f *Feeder) drainInput(ctx context.Context) error {
-	// Purge the driver's receive buffer where the port supports it. bufio
-	// may already hold bytes of its own, so the buffered reader is reset too.
+	// The boot banner can straddle bufio and the driver's receive queue.
+	// Read only what's already there, never waiting for a banner or an ok.
+	n := f.reader.Buffered()
+	boot := make([]byte, n+4096)
+	if _, err := io.ReadFull(f.reader, boot[:n]); err != nil {
+		return err
+	}
+	if port, ok := f.tty.(interface{ SetReadTimeout(time.Duration) error }); ok && port.SetReadTimeout(0) == nil {
+		// Bound the snapshot even if the printer never stops talking. Restore
+		// blocking reads before the first command, or fail the handshake.
+		var readErr error
+		for n < len(boot) && ctx.Err() == nil {
+			var count int
+			count, readErr = f.tty.Read(boot[n:])
+			n += count
+			if count == 0 || readErr != nil {
+				break
+			}
+		}
+		if err := port.SetReadTimeout(serial.NoTimeout); err != nil {
+			return fmt.Errorf("restoring blocking reads: %w", err)
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	for line := range strings.Lines(string(boot[:n])) {
+		if text, complete := strings.CutSuffix(line, "\n"); complete {
+			f.readPrinterInfo(strings.TrimSuffix(text, "\r"), true)
+		}
+	}
+
+	// Purge the rest, including any handshake acknowledgements that arrived
+	// while we were parsing. None of this input goes through ack().
 	if port, ok := f.tty.(interface{ ResetInputBuffer() error }); ok {
-		if err := port.ResetInputBuffer(); err != nil {
-			return err
-		}
+		return port.ResetInputBuffer()
 	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-
-		n := f.reader.Buffered()
-		if n == 0 {
-			return nil
-		}
-		discarded, err := f.reader.Discard(n)
-		if err != nil {
-			return err
-		}
-		log.Debugf("Feeder: discarded %d bytes of startup input", discarded)
-	}
+	return nil
 }
 
 func (f *Feeder) read(ctx context.Context) {
@@ -349,61 +406,66 @@ func (f *Feeder) read(ctx context.Context) {
 			bufStr := string(buf)
 
 			log.Debug("Feeder: READING: ", bufStr)
+			// "MMU => 'start'" and "fsensor_oq_meassure_start" are not boots.
+			start := strings.HasSuffix(bufStr, "start") && !strings.Contains(bufStr, "fsensor")
 			switch {
-			case strings.HasPrefix(bufStr, "ok") && seenStart:
+			case !seenStart:
+				// Opening the port can reset an MK3 mid-sentence, leaving
+				// "MMU is Ofstart". Buddy echoes our M118 start instead.
+				if !start {
+					f.readPrinterInfo(bufStr, true)
+					continue
+				}
+				// Give the firmware a moment to finish booting, then
+				// discard anything it queued while doing so.
+				//
+				// This drain is what makes acknowledgement accounting
+				// sound. The handshake writes generate replies of their
+				// own, and they can sit unread in the input buffer while
+				// we wait here. Without clearing them, the first gcode
+				// command would be satisfied by a reply the printer
+				// emitted before it ever saw that command, and every
+				// acknowledgement afterwards would belong to the previous
+				// command. No counter can tell those apart after the
+				// fact: reading a line tells you when you read it, not
+				// when the printer said it.
+				select {
+				case <-time.After(startSettleDelay):
+				case <-ctx.Done():
+					return
+				}
+				if err := f.drainInput(ctx); err != nil {
+					if f.isCancelled() {
+						return
+					}
+					log.Errorf("Feeder: Error draining startup input: %v", err)
+					f.setStatus(Error)
+					f.fail(fmt.Errorf("printer connection lost: %w", err))
+					return
+				}
+				seenStart = true
+				f.readyOnce.Do(func() { close(f.ready) })
+			case start:
+				// A reset can also interrupt an "ok" or an MMU status line.
+				// Never credit "okstart" to the outstanding command.
+				log.Warning("Feeder: Second 'start' sequence")
+				f.setStatus(Error)
+				f.fail(errors.New("printer reset during print"))
+				return
+			case strings.HasPrefix(bufStr, "ok"):
 				f.ack(ctx)
+			case strings.HasPrefix(bufStr, "FIRMWARE_NAME:"):
+				f.readPrinterInfo(bufStr, false)
+			case strings.HasPrefix(bufStr, "Cap:"):
+				// Cap:PRUSA_MMU2:1 advertises support, not a pause.
+				continue
 			case strings.Contains(bufStr, "fsensor"):
 				f.setStatus(FSensorBusy)
 			case strings.Contains(bufStr, "MMU"):
-				if strings.Contains(bufStr, "DISABLED") {
+				if mmuIdleRegexp.MatchString(bufStr) {
 					continue
 				}
 				f.setStatus(MMUBusy)
-			case strings.Contains(bufStr, "start"):
-				// When serial connection is established:
-				// Prusa MK3 returns "start"
-				// Prusa MK4 (Firmware Buddy) returns "start"
-				// We consider this event as "ready to print"
-				//
-				// If the first "start" is given - it says printer is ready
-				// If the second "start" is given - somebody reset the printer
-				if !seenStart {
-					// Give the firmware a moment to finish booting, then
-					// discard anything it queued while doing so.
-					//
-					// This drain is what makes acknowledgement accounting
-					// sound. The handshake writes generate replies of their
-					// own, and they can sit unread in the input buffer while
-					// we wait here. Without clearing them, the first gcode
-					// command would be satisfied by a reply the printer
-					// emitted before it ever saw that command, and every
-					// acknowledgement afterwards would belong to the previous
-					// command. No counter can tell those apart after the
-					// fact: reading a line tells you when you read it, not
-					// when the printer said it.
-					select {
-					case <-time.After(startSettleDelay):
-					case <-ctx.Done():
-						return
-					}
-					if err := f.drainInput(ctx); err != nil {
-						if f.isCancelled() {
-							return
-						}
-						log.Errorf("Feeder: Error draining startup input: %v", err)
-						f.setStatus(Error)
-						f.fail(fmt.Errorf("printer connection lost: %w", err))
-						return
-					}
-					seenStart = true
-					f.readyOnce.Do(func() { close(f.ready) })
-				} else if strings.HasSuffix(bufStr, "start") {
-					// This is most likely a reset button press on MK3
-					log.Warning("Feeder: Second 'start' sequence")
-					f.setStatus(Error)
-					f.fail(errors.New("printer reset during print"))
-					return
-				}
 			}
 		}
 	}

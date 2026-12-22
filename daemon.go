@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -27,11 +28,13 @@ type Daemon struct {
 	ie         *InternEndpoint
 	statusChan chan juggler.JobStatus
 
-	// mu guards job and feeder, which are read by HTTP handlers while the
-	// polling loop writes them.
+	// mu guards job, feeder and printer, which are read by HTTP handlers while
+	// the polling loop writes them.
 	mu     sync.RWMutex
 	job    *juggler.Job
 	feeder *gcodefeeder.Feeder
+	// Cache the last report so /info can show it while the port is closed.
+	printer gcodefeeder.PrinterInfo
 }
 
 // jobSnapshot returns a copy of the current job, safe to read outside the lock.
@@ -59,6 +62,29 @@ func (daemon *Daemon) setFeeder(f *gcodefeeder.Feeder) {
 	daemon.feeder = f
 }
 
+func (daemon *Daemon) printerInfo() gcodefeeder.PrinterInfo {
+	daemon.mu.RLock()
+	defer daemon.mu.RUnlock()
+	return daemon.printer
+}
+
+// Keep each report as a unit. A firmware-only banner doesn't identify a model.
+func (daemon *Daemon) rememberPrinter(info gcodefeeder.PrinterInfo) {
+	if info == (gcodefeeder.PrinterInfo{}) {
+		return
+	}
+	daemon.mu.Lock()
+	defer daemon.mu.Unlock()
+	// Keep the full M115 report when the MK3 banner only adds a build number.
+	if info.Model == "" && daemon.printer.Model != "" {
+		build, hasBuild := strings.CutPrefix(info.Firmware, daemon.printer.Firmware+"-")
+		if info.Firmware == daemon.printer.Firmware || (hasBuild && build != "" && build[0] >= '0' && build[0] <= '9') {
+			return
+		}
+	}
+	daemon.printer = info
+}
+
 // mutateJob applies fn to the job under the write lock.
 func (daemon *Daemon) mutateJob(fn func(*juggler.Job)) {
 	daemon.mu.Lock()
@@ -76,7 +102,6 @@ func (daemon *Daemon) registerHandlers(mux *http.ServeMux) {
 }
 
 func (daemon *Daemon) Start() {
-	var err error
 	if daemon.config.Insecure {
 		log.Warning("TLS certificate verification is DISABLED (-insecure)")
 		http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- opt-in via -insecure flag
@@ -89,10 +114,22 @@ func (daemon *Daemon) Start() {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go func() { log.Fatal(server.ListenAndServe()) }()
+	// Bind first so a second daemon cannot reset the printer on its way out.
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	daemon.statusChan = make(chan juggler.JobStatus, 10)
+	go func() { log.Fatal(server.Serve(listener)) }()
 	log.Debug("Started http server on ", daemon.config.Listen)
 
-	daemon.statusChan = make(chan juggler.JobStatus, 10)
+	// Finish the USB query before the queue can hand us a job.
+	if info, err := gcodefeeder.ProbePrinter(daemon.config.Serial); err != nil {
+		log.Warnf("Startup printer check failed: %v", err)
+	} else {
+		daemon.rememberPrinter(info)
+	}
+
 	var oldStatus juggler.JobStatus
 
 	if err := daemon.ie.reschedule(); err != nil {
@@ -214,6 +251,7 @@ func (daemon *Daemon) Start() {
 				daemon.UpdateStatus(juggler.StatusCancelling)
 				break
 			}
+			daemon.rememberPrinter(feeder.PrinterInfo())
 			feederStatus := feeder.Status()
 			progress := float64(feeder.Progress())
 			daemon.mutateJob(func(j *juggler.Job) {
@@ -342,16 +380,19 @@ func (daemon *Daemon) InfoHandler(w http.ResponseWriter, _ *http.Request) {
 	juggler.SetJSONHeaders(w)
 
 	current := daemon.jobSnapshot()
+	printer := daemon.printerInfo()
 	job := &juggler.Job{
-		ID:          current.ID,
-		Owner:       current.Owner,
-		Filename:    current.Filename,
-		Progress:    current.Progress,
-		Status:      current.Status,
-		Color:       current.Color,
-		Fetched:     current.Fetched,
-		Scheduled:   current.Scheduled,
-		PrinterName: daemon.config.InternEndpoint.PrinterName,
+		ID:              current.ID,
+		Owner:           current.Owner,
+		Filename:        current.Filename,
+		Progress:        current.Progress,
+		Status:          current.Status,
+		Color:           current.Color,
+		Fetched:         current.Fetched,
+		Scheduled:       current.Scheduled,
+		PrinterName:     daemon.config.InternEndpoint.PrinterName,
+		PrinterModel:    printer.Model,
+		PrinterFirmware: printer.Firmware,
 	}
 
 	b, err := json.Marshal(job)

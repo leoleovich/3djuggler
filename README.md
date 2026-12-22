@@ -82,12 +82,28 @@ wait for the daemon to apply the state transition before responding.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /info` | Current job as JSON: owner, file name, status, progress |
+| `GET /info` | Current job as JSON: owner, file name, status, progress and any printer information reported over serial |
 | `GET /start` | Confirm and start the job, or resume a paused one |
 | `GET /pause` | Pause the running job |
 | `GET /cancel` | Cancel the running job |
 | `GET /reschedule` | Give the owner more time to confirm |
-| `GET /version` | Build commit, as plain text |
+| `GET /version` | Build commit of the daemon, as plain text |
+
+`/info` caches printer information until the daemon restarts. An MK3 boot
+banner supplies `printer_firmware` (for example `3.14.1-8237_74a577bc0`).
+A full identification reply also supplies `printer_model` and takes precedence
+over a banner for the same release. Missing fields are omitted. The version
+requested by the slicer (`M115 U...`) is not an installed firmware version.
+
+### Startup firmware check
+
+At startup, before fetching any job, 3djuggler sends `M115` once over the
+same USB serial port it uses for printing. It caches the model and firmware
+only after a valid response and a final `ok`. It closes the port even on
+failure. A print opens it again normally, with no query added to the G-code.
+
+Opening the port resets an MK3. Restarting 3djuggler can therefore interrupt
+an SD-card print.
 
 ## Job lifecycle
 
