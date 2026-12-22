@@ -490,7 +490,10 @@ func TestFSensorPausesPrint(t *testing.T) {
 	printer.emit("fsensor: filament runout")
 
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Feed() returned error: %v", err)
+		}
 	case <-time.After(testTimeout):
 		t.Fatal("Feed() did not return in time")
 	}
@@ -582,7 +585,11 @@ func TestCancelDuringFeedIsRaceFree(t *testing.T) {
 	wg.Wait()
 
 	select {
-	case <-done:
+	case err := <-done:
+		// The last command may finish before the cancel reaches the feeder.
+		if err != nil && !errors.Is(err, ErrCancelled) {
+			t.Fatalf("Feed() returned error: %v", err)
+		}
 	case <-time.After(testTimeout):
 		t.Fatal("Feed() did not return after Cancel")
 	}
@@ -625,17 +632,18 @@ func TestConcurrentStatusAndProgressAccess(t *testing.T) {
 		}()
 	}
 
-	// The fake printer reports EOF once its scripted lines run out, which is
-	// now a printer failure rather than a clean finish. Either outcome is
-	// fine here: this test is about unsynchronised access to status and
-	// progress, which -race checks on every call above.
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Feed() returned error: %v", err)
+		}
 	case <-time.After(testTimeout):
 		t.Fatal("Feed() did not return in time")
 	}
-	close(stop)
-	wg.Wait()
 }
 
 // --- Regression tests for review findings -------------------------------
@@ -724,7 +732,10 @@ func TestUnexpectedEOFIsNotASuccessfulPrint(t *testing.T) {
 	printer.Close()
 
 	select {
-	case <-done:
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Feed succeeded after the port died")
+		}
 	case <-time.After(testTimeout):
 		t.Fatal("Feed did not return after the port died")
 	}
@@ -842,8 +853,8 @@ func TestAckBeforeCommandIsDropped(t *testing.T) {
 
 	// If the stray ok had been retained, write() would return immediately.
 	select {
-	case <-done:
-		t.Fatal("write() completed on an ok that predated the command")
+	case err := <-done:
+		t.Fatalf("write() returned %v before a genuine acknowledgement", err)
 	case <-time.After(150 * time.Millisecond):
 	}
 
