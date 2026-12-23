@@ -19,6 +19,7 @@ func parseIdentification(line string) (PrinterInfo, bool) {
 }
 
 // ProbePrinter asks for the model and firmware once, then releases the port.
+// On a timeout it can return a firmware-only MK3 boot banner with the error.
 // Do not use Feed here. Its cleanup sends heater and fan commands.
 func ProbePrinter(deviceName string) (PrinterInfo, error) {
 	port, err := connect(deviceName)
@@ -42,9 +43,12 @@ func probePrinter(port probePort) (info PrinterInfo, err error) {
 		}
 	}()
 
-	// Allow the MK3 bootloader to exit. Buddy may not send a boot banner at
-	// all. Neither a banner nor an old ok is an answer to this query.
-	time.Sleep(4 * time.Second)
+	// The MK3 prints its firmware before it can answer commands. Keep that
+	// banner separate from the reply: even an old M115 and ok are discarded.
+	banner, err := readBootFirmware(port)
+	if err != nil {
+		return PrinterInfo{}, fmt.Errorf("reading startup input: %w", err)
+	}
 	if err := port.ResetInputBuffer(); err != nil {
 		return PrinterInfo{}, fmt.Errorf("clearing startup input: %w", err)
 	}
@@ -55,10 +59,19 @@ func probePrinter(port probePort) (info PrinterInfo, err error) {
 		return PrinterInfo{}, io.ErrShortWrite
 	}
 
-	r := bufio.NewReader(probeReader{port, time.Now().Add(10 * time.Second)})
+	// A boot-time LCD prompt can hold the MK3 for 30 seconds. Give it
+	// time to finish without ever resending M115 or extending the deadline.
+	wait := 10 * time.Second
+	if banner != "" {
+		wait = 40 * time.Second
+	}
+	r := bufio.NewReader(probeReader{port, time.Now().Add(wait)})
 	for {
 		line, err := r.ReadSlice('\n')
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && info.Model == "" {
+				return PrinterInfo{Firmware: banner}, fmt.Errorf("reading M115: %w", err)
+			}
 			return PrinterInfo{}, fmt.Errorf("reading M115: %w", err)
 		}
 		text := strings.TrimSpace(string(line))
@@ -76,6 +89,39 @@ func probePrinter(port probePort) (info PrinterInfo, err error) {
 			info = report
 		case strings.HasSuffix(text, "start"), strings.HasPrefix(text, "Error:"):
 			return PrinterInfo{}, errors.New("printer reset or error during M115")
+		}
+	}
+}
+
+// Use the existing bootloader wait to collect complete lines. Buddy can be
+// silent for the whole interval. Only a fresh start followed by the version
+// echo counts, never a slicer command or an unacknowledged machine report.
+func readBootFirmware(port probePort) (string, error) {
+	if err := port.ResetInputBuffer(); err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	r := bufio.NewReader(probeReader{port, deadline})
+	started := false
+	var firmware string
+	for {
+		line, err := r.ReadSlice('\n')
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Some serial drivers round a timeout down to whole milliseconds.
+			time.Sleep(time.Until(deadline))
+			return firmware, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		text := strings.TrimSpace(string(line))
+		if text == "start" {
+			started, firmware = true, ""
+		} else if started {
+			if m := bootVersion.FindStringSubmatch(text); m != nil {
+				firmware = m[1]
+				started = false
+			}
 		}
 	}
 }

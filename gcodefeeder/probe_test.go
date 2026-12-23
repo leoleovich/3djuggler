@@ -14,15 +14,17 @@ const mk3Report = "FIRMWARE_NAME:Prusa-Firmware 3.14.1 based on Marlin PROTOCOL_
 
 type probeStub struct {
 	writes strings.Builder
+	boot   string
+	delay  time.Duration
 	reply  string
 	limit  time.Duration
 	busy   bool
-	purged bool
+	purges int
 	closed bool
 }
 
 func (p *probeStub) ResetInputBuffer() error {
-	p.purged = true
+	p.purges++
 	return nil
 }
 
@@ -37,7 +39,7 @@ func (p *probeStub) Close() error {
 }
 
 func (p *probeStub) Write(b []byte) (int, error) {
-	if !p.purged || p.closed {
+	if p.purges != 2 || p.closed {
 		return 0, errors.New("write outside the probe")
 	}
 	return p.writes.Write(b)
@@ -46,6 +48,21 @@ func (p *probeStub) Write(b []byte) (int, error) {
 func (p *probeStub) Read(b []byte) (int, error) {
 	if p.closed || p.limit <= 0 {
 		return 0, io.ErrClosedPipe
+	}
+	if p.writes.Len() == 0 {
+		if p.boot == "" {
+			time.Sleep(p.limit)
+			return 0, nil
+		}
+		b[0], p.boot = p.boot[0], p.boot[1:]
+		return 1, nil
+	}
+	if p.delay > 0 {
+		time.Sleep(min(p.delay, p.limit))
+		if p.delay >= p.limit {
+			return 0, nil
+		}
+		p.delay = 0
 	}
 	if p.reply != "" {
 		// Split both the identification and the final ok across reads.
@@ -59,6 +76,37 @@ func (p *probeStub) Read(b []byte) (int, error) {
 	}
 	time.Sleep(p.limit)
 	return 0, nil
+}
+
+func TestProbeBootBanner(t *testing.T) {
+	const boot = "start\r\necho: 3.14.1-8237_74a577bc0\r\necho:MMU is Off\n"
+	for _, tt := range []struct {
+		name, startup, reply string
+		elapsed              time.Duration
+		want                 PrinterInfo
+	}{
+		{"LCD clears", boot, mk3Report + "ok\n", 34 * time.Second, PrinterInfo{Model: "Prusa i3 MK3S", Firmware: "3.14.1"}},
+		{"LCD stays busy", boot, "echo:busy: paused for user\n", 44 * time.Second, PrinterInfo{Firmware: "3.14.1-8237_74a577bc0"}},
+		{"no final ok", boot, mk3Report, 44 * time.Second, PrinterInfo{}},
+		{"no start", "echo: 3.13.3-7094\n" + mk3Report + "ok\n", "", 14 * time.Second, PrinterInfo{}},
+		{"reset clears old banner", boot + "start\n", "", 14 * time.Second, PrinterInfo{}},
+		{"truncated banner", "start\necho: 3.14.1-82", "", 14 * time.Second, PrinterInfo{}},
+		{"slicer request", "start\nM115 U3.14.1\n", "", 14 * time.Second, PrinterInfo{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := &probeStub{boot: tt.startup, reply: tt.reply, delay: 30 * time.Second}
+				start := time.Now()
+				got, err := probePrinter(p)
+				if got != tt.want || (err == nil) != (tt.want.Model != "") || (err != nil && !errors.Is(err, context.DeadlineExceeded)) || time.Since(start) != tt.elapsed {
+					t.Fatalf("got %+v, %v after %v, want %+v after %v", got, err, time.Since(start), tt.want, tt.elapsed)
+				}
+				if !p.closed || p.writes.String() != "M115\n" {
+					t.Fatalf("closed=%t, wrote %q", p.closed, p.writes.String())
+				}
+			})
+		})
+	}
 }
 
 func TestProbePrinter(t *testing.T) {

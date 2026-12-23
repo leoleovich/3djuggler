@@ -98,9 +98,11 @@ requested by the slicer (`M115 U...`) is not an installed firmware version.
 ### Startup firmware check
 
 At startup, before fetching any job, 3djuggler sends `M115` once over the
-same USB serial port it uses for printing. It caches the model and firmware
-only after a valid response and a final `ok`. It closes the port even on
-failure. A print opens it again normally, with no query added to the G-code.
+same USB serial port it uses for printing. It waits up to 10 seconds for the
+reply, or 40 seconds after an MK3 boot banner to allow for an LCD prompt.
+A model requires a full reply and a final `ok`. If the printer never replies,
+the boot banner alone can still supply the firmware version. The port closes
+even on failure. A print opens it again normally, with no query added to the G-code.
 
 Opening the port resets an MK3. Restarting 3djuggler can therefore interrupt
 an SD-card print.

@@ -132,11 +132,12 @@ func (daemon *Daemon) Start() {
 	log.Debug("Started http server on ", daemon.config.Listen)
 
 	// Finish the USB query before the queue can hand us a job.
-	if info, err := gcodefeeder.ProbePrinter(daemon.config.Serial); err != nil {
-		log.Warnf("Startup printer check failed: %v", err)
-	} else {
-		daemon.rememberPrinter(info)
+	info, probeErr := gcodefeeder.ProbePrinter(daemon.config.Serial)
+	if probeErr != nil {
+		log.Warnf("Startup printer check failed: %v", probeErr)
 	}
+	// Even when M115 times out, the MK3 may have announced its firmware.
+	daemon.rememberPrinter(info)
 
 	var oldStatus juggler.JobStatus
 
