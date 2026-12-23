@@ -126,6 +126,48 @@ func TestFirmwareRequest(t *testing.T) {
 	}
 }
 
+func TestMalformedFirmwareRequest(t *testing.T) {
+	if programmerDigest() == "" {
+		t.Skip("no programmer for this platform")
+	}
+	d := newTestDaemon(juggler.StatusWaitingJob)
+	d.firmwareDir = t.TempDir()
+	d.printer = gcodefeeder.PrinterInfo{Model: "Prusa i3 MK3S", Firmware: "3.13.3"}
+	path := filepath.Join(d.firmwareDir, "prusa.apply")
+	d.checkFirmware(t.Context())
+	old := d.firmware.Nonce
+	putFile(t, d.firmwareDir, "prusa.apply", strings.Repeat("x", 257))
+	d.checkFirmware(t.Context())
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("oversized request not consumed: %v", err)
+	}
+	if old == "" || d.firmware.Nonce != "" || d.firmware.Result != "request rejected" {
+		t.Fatalf("oversized request not rejected: %+v", d.firmware)
+	}
+	d.checkFirmware(t.Context())
+	fresh := d.firmware.Nonce
+	d.checkFirmware(t.Context())
+	if fresh == "" || fresh == old || d.firmware.Nonce != fresh {
+		t.Fatal("next idle nonce did not stay valid")
+	}
+
+	// A nonempty directory cannot be consumed. Never remove its contents or
+	// advertise another nonce until an operator clears the obstruction.
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	putFile(t, path, "keep", "untouched")
+	for range 2 {
+		d.checkFirmware(t.Context())
+		if d.firmware.Nonce != "" || d.job.Status != juggler.StatusWaitingJob || d.recoveryRequired() {
+			t.Fatalf("armed with blocked request: %+v", d.firmware)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(path, "keep")); err != nil || string(data) != "untouched" {
+		t.Fatal("removed unrelated data", err)
+	}
+}
+
 func TestFirmwareTransaction(t *testing.T) {
 	for _, tt := range []struct {
 		fail     string

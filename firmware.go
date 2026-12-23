@@ -66,20 +66,25 @@ func (d *Daemon) checkFirmware(ctx context.Context) {
 		return
 	}
 	nonce := d.firmware.Nonce
-	if nonce == "" {
-		d.firmware.Nonce = rand.Text()
-		d.mu.Unlock()
-		return
-	}
 	d.mu.Unlock()
 
 	path := filepath.Join(d.firmwareDir, "prusa.apply")
 	data, err := readStaged(path, 256)
 	if errors.Is(err, os.ErrNotExist) {
+		// Don't issue a new nonce while a stale request is stuck on disk.
+		if nonce == "" {
+			d.mu.Lock()
+			d.firmware.Nonce = rand.Text()
+			d.mu.Unlock()
+		}
 		return
 	}
 	d.invalidateFirmwareRequest()
-	if err != nil || os.Remove(path) != nil || !validRequest(string(data), d.ie.PrinterName, nonce, image.digest, time.Now()) {
+	// Consume even a malformed request, but never flash if removal failed.
+	if err = errors.Join(err, os.Remove(path)); err != nil {
+		log.Warnf("Cannot consume prusa.apply: %v", err)
+	}
+	if err != nil || nonce == "" || !validRequest(string(data), d.ie.PrinterName, nonce, image.digest, time.Now()) {
 		d.mu.Lock()
 		d.firmware.Result = "request rejected"
 		d.mu.Unlock()
