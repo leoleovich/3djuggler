@@ -107,6 +107,61 @@ even on failure. A print opens it again normally, with no query added to the G-c
 Opening the port resets an MK3. Restarting 3djuggler can therefore interrupt
 an SD-card print.
 
+## Manual MK3 firmware upgrade
+
+This is an operator action, not part of a print or a regular deployment. The
+first supported upgrade is **stock MK3 or MK3S/MK3S+**, no MMU, from 3.13.2
+or 3.13.3 to [3.14.1](https://github.com/prusa3d/Prusa-Firmware/releases/tag/v3.14.1).
+Use the matching unmodified `MULTILANG.hex` file. A boot banner alone, Revo,
+MK4/Buddy, other versions, downgrades and unrecognized images are refused.
+
+1. Take the printer out of service. Have someone at the printer verify the
+   model, stock E3D V6 hotend, no MMU, no SD print, a cool idle machine and
+   stable power. **Opening the serial port resets the MK3 before any software
+   check can detect an independent SD job.** Keep a recovery laptop nearby.
+2. Use a build of 3djuggler with this feature. `GET /firmware` is read-only.
+   It reports the printer, source and target versions, the allowed SHA-256
+   digests and, only after an idle poll, a one-time `nonce`. No upload or
+   flashing endpoint is exposed on the touchscreen API.
+3. Build `avrdude-slic3r` from the [pinned PrusaSlicer source](https://github.com/prusa3d/PrusaSlicer/tree/e45e1e9d08781ef3aac1bfaed6af4be1e14b23fb)
+   with `tools/build-programmer.sh /path/to/PrusaSlicer aarch64` (Linux, Zig
+   0.16.0 and xxd; use `x86_64` for a Linux test host). Generic avrdude is
+   not interchangeable. Do not put either binary or the HEX in this repository.
+4. On panels with authenticated BrightSign DWS, the SD root must be the
+   trusted directory containing the daemon config. Use the helper below from
+   a trusted management network. It needs bash, curl, jq and sha256sum. The
+   panel password is read from stdin. `PANEL_CURL_CONFIG` can name a curl
+   configuration for proxy settings; never put panel credentials in it.
+
+```sh
+tools/prusa-upload.sh panel.example.org PrinterName MK3S_MK3S+_FW_3.14.1_MULTILANG.hex ./avrdude-slic3r-aarch64
+```
+
+By default this **only stages** `prusa.hex` and `avrdude-slic3r` and verifies
+both by downloading them again. To stage and request the upgrade in one
+command, append `--apply-idle-stock` after the physical checks. This writes
+`prusa.apply` last, containing the idle nonce, image SHA-256, expiration
+(90 seconds), and expected printer name. DWS write access is administrative
+access. Use a dedicated config directory, not a shared writable directory.
+Never put `prusa.apply`
+in a software bundle. A job, a failed poll or a restart invalidates the nonce.
+
+The polling loop consumes a request once, only after an empty queue response.
+It snapshots and checks both files, rechecks the connected printer using
+`M115`, `M27`, `PRUSA Rev` and `M862.2 Q`, then runs Prusa's programmer twice
+on the configured serial port: controller first, external languages second.
+It checks the USB enumeration, full readback counts and the installed build
+and model before taking another job. Do not reboot or unplug during this time.
+
+Check `/firmware` for `result: verified` and `/info` for the new firmware.
+An accepted upload is **not** success. On a preflight rejection inspect the
+log and staged files. An interrupted write or failed verification leaves
+`prusa.hold` and blocks jobs even after restart. Recover locally using
+[PrusaSlicer](https://help.prusa3d.com/article/how-to-update-firmware-mk3s-mk3s-mk3_2227),
+check the LCD, model and calibration, then remove the hold file and restart
+3djuggler. Never clear it just to retry. Do not return the printer to service
+until the operator has checked it.
+
 ## Job lifecycle
 
 ```

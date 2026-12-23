@@ -35,7 +35,11 @@ type probePort interface {
 	SetReadTimeout(time.Duration) error
 }
 
-func probePrinter(port probePort) (info PrinterInfo, err error) {
+func probePrinter(port probePort) (PrinterInfo, error) {
+	return probeAndCheck(port, nil)
+}
+
+func probeAndCheck(port probePort, check func(PrinterInfo, string, *bufio.Reader) error) (info PrinterInfo, err error) {
 	defer func() {
 		if closeErr := port.Close(); closeErr != nil {
 			info = PrinterInfo{}
@@ -79,6 +83,11 @@ func probePrinter(port probePort) (info PrinterInfo, err error) {
 		case text == "ok":
 			if info.Model == "" {
 				return PrinterInfo{}, errors.New("M115 acknowledged without identification")
+			}
+			if check != nil {
+				if err := check(info, banner, r); err != nil {
+					return PrinterInfo{}, err
+				}
 			}
 			return info, nil
 		case strings.HasPrefix(text, "FIRMWARE_NAME:"):

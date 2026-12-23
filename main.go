@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"time"
 
@@ -158,8 +159,9 @@ func main() {
 	log.Infof("config: %v", config.InternEndpoint)
 
 	daemon := &Daemon{
-		config: config,
-		job:    &juggler.Job{Status: juggler.StatusWaitingJob},
+		firmwareDir: filepath.Dir(configFile),
+		config:      config,
+		job:         &juggler.Job{Status: juggler.StatusWaitingJob},
 		ie: &InternEndpoint{
 			APIApp: config.InternEndpoint.APIApp,
 			APIKey: config.InternEndpoint.APIKey,

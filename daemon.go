@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -28,11 +29,14 @@ type Daemon struct {
 	ie         *InternEndpoint
 	statusChan chan juggler.JobStatus
 
-	// mu guards job, feeder and printer, which are read by HTTP handlers while
+	firmwareDir string
+
+	// mu guards job, feeder, firmware and printer, which are read by HTTP handlers while
 	// the polling loop writes them.
-	mu     sync.RWMutex
-	job    *juggler.Job
-	feeder *gcodefeeder.Feeder
+	firmware firmwareStatus
+	mu       sync.RWMutex
+	job      *juggler.Job
+	feeder   *gcodefeeder.Feeder
 	// Cache the last report so /info can show it while the port is closed.
 	printer gcodefeeder.PrinterInfo
 }
@@ -68,18 +72,6 @@ func (daemon *Daemon) printerInfo() gcodefeeder.PrinterInfo {
 	return daemon.printer
 }
 
-// MK3 uses '+' in M115 and '-' in the boot banner for the same build.
-// Some M115 replies omit the build entirely. Never discard a known build
-// when comparing two reports, or treat a prerelease as a build number.
-func matchesBootFirmware(reported, banner string) bool {
-	if reported == banner {
-		return true
-	}
-	release, build, hasBuild := strings.Cut(reported, "+")
-	suffix, ok := strings.CutPrefix(banner, release+"-")
-	return ok && suffix != "" && suffix[0] >= '0' && suffix[0] <= '9' && (!hasBuild || suffix == build)
-}
-
 // Keep each report as a unit. A firmware-only banner doesn't identify a model.
 func (daemon *Daemon) rememberPrinter(info gcodefeeder.PrinterInfo) {
 	if info == (gcodefeeder.PrinterInfo{}) {
@@ -87,7 +79,7 @@ func (daemon *Daemon) rememberPrinter(info gcodefeeder.PrinterInfo) {
 	}
 	daemon.mu.Lock()
 	defer daemon.mu.Unlock()
-	if info.Model == "" && daemon.printer.Model != "" && matchesBootFirmware(daemon.printer.Firmware, info.Firmware) {
+	if info.Model == "" && daemon.printer.Model != "" && gcodefeeder.MatchesBootFirmware(daemon.printer.Firmware, info.Firmware) {
 		return
 	}
 	daemon.printer = info
@@ -102,6 +94,7 @@ func (daemon *Daemon) mutateJob(fn func(*juggler.Job)) {
 
 func (daemon *Daemon) registerHandlers(mux *http.ServeMux) {
 	mux.HandleFunc("/info", daemon.InfoHandler)
+	mux.HandleFunc("GET /firmware", daemon.firmwareHandler)
 	mux.HandleFunc("/start", daemon.StartHandler)
 	mux.HandleFunc("/pause", daemon.PauseHandler)
 	mux.HandleFunc("/reschedule", daemon.RescheduleHandler)
@@ -128,8 +121,19 @@ func (daemon *Daemon) Start() {
 		log.Fatal(err)
 	}
 	daemon.statusChan = make(chan juggler.JobStatus, 10)
-	go func() { log.Fatal(server.Serve(listener)) }()
 	log.Debug("Started http server on ", daemon.config.Listen)
+	go daemon.poll()
+	log.Fatal(server.Serve(listener))
+}
+
+func (daemon *Daemon) poll() {
+	// Keep the status API up, but never open USB or poll for a job after
+	// an interrupted flash. Recovery requires an operator and a restart.
+	if daemon.recoveryRequired() {
+		log.Error("Printer firmware recovery required")
+		return
+	}
+	var err error
 
 	// Finish the USB query before the queue can hand us a job.
 	info, probeErr := gcodefeeder.ProbePrinter(daemon.config.Serial)
@@ -158,18 +162,29 @@ func (daemon *Daemon) Start() {
 		}
 		log.Infof("My status is: '%s'", daemon.jobStatus())
 
-		if err = daemon.ie.reportStat(); err != nil {
-			log.Error(err)
+		heartbeatErr := daemon.ie.reportStat()
+		if heartbeatErr != nil {
+			log.Error(heartbeatErr)
 		}
 
 		switch daemon.jobStatus() {
 		case juggler.StatusWaitingJob, juggler.StatusButtonTimeout:
 			daemon.mutateJob(func(j *juggler.Job) { j.ID = 0 })
-			if err = daemon.ie.nextJob(); err != nil {
-				// An empty queue is the normal case, not an error.
-				if errors.Is(err, ErrNothingToPrint) {
-					log.Debug("Nothing to print")
-				} else {
+			err = daemon.ie.nextJob()
+			if errors.Is(err, ErrNothingToPrint) && heartbeatErr == nil {
+				log.Debug("Nothing to print")
+				if daemon.jobStatus() == juggler.StatusButtonTimeout && daemon.currentFeeder() == nil && len(daemon.statusChan) == 0 {
+					daemon.mutateJob(func(j *juggler.Job) { j.Status = juggler.StatusWaitingJob })
+				}
+				daemon.checkFirmware(context.Background())
+				if daemon.jobStatus() == firmwareRecovery {
+					return
+				}
+				break
+			}
+			daemon.invalidateFirmwareRequest()
+			if err != nil {
+				if !errors.Is(err, ErrNothingToPrint) {
 					log.Error(err)
 				}
 				break
