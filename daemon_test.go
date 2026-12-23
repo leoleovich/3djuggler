@@ -183,6 +183,19 @@ func TestInfoHandlerReportsPrinter(t *testing.T) {
 		t.Errorf("boot banner displaced full identification: %v", got)
 	}
 
+	const identified = "3.14.1+8237_74a577bc0"
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Model: "Prusa i3 MK3S", Firmware: identified})
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Firmware: "3.14.1-8237_74a577bc0"})
+	if got := info(); got["printer_model"] != "Prusa i3 MK3S" || got["printer_firmware"] != identified {
+		t.Errorf("different build separator displaced full identification: %v", got)
+	}
+
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Firmware: "3.14.1-8238_74a577bc0"})
+	if got := info(); got["printer_model"] != nil || got["printer_firmware"] != "3.14.1-8238_74a577bc0" {
+		t.Errorf("different build retained stale identification: %v", got)
+	}
+
+	d.rememberPrinter(gcodefeeder.PrinterInfo{Model: "Prusa i3 MK3S", Firmware: identified})
 	d.rememberPrinter(gcodefeeder.PrinterInfo{Firmware: "3.13.3-7094"})
 	boot := info()
 	if _, ok := boot["printer_model"]; ok || boot["printer_firmware"] != "3.13.3-7094" {

@@ -68,6 +68,18 @@ func (daemon *Daemon) printerInfo() gcodefeeder.PrinterInfo {
 	return daemon.printer
 }
 
+// MK3 uses '+' in M115 and '-' in the boot banner for the same build.
+// Some M115 replies omit the build entirely. Never discard a known build
+// when comparing two reports, or treat a prerelease as a build number.
+func matchesBootFirmware(reported, banner string) bool {
+	if reported == banner {
+		return true
+	}
+	release, build, hasBuild := strings.Cut(reported, "+")
+	suffix, ok := strings.CutPrefix(banner, release+"-")
+	return ok && suffix != "" && suffix[0] >= '0' && suffix[0] <= '9' && (!hasBuild || suffix == build)
+}
+
 // Keep each report as a unit. A firmware-only banner doesn't identify a model.
 func (daemon *Daemon) rememberPrinter(info gcodefeeder.PrinterInfo) {
 	if info == (gcodefeeder.PrinterInfo{}) {
@@ -75,12 +87,8 @@ func (daemon *Daemon) rememberPrinter(info gcodefeeder.PrinterInfo) {
 	}
 	daemon.mu.Lock()
 	defer daemon.mu.Unlock()
-	// Keep the full M115 report when the MK3 banner only adds a build number.
-	if info.Model == "" && daemon.printer.Model != "" {
-		build, hasBuild := strings.CutPrefix(info.Firmware, daemon.printer.Firmware+"-")
-		if info.Firmware == daemon.printer.Firmware || (hasBuild && build != "" && build[0] >= '0' && build[0] <= '9') {
-			return
-		}
+	if info.Model == "" && daemon.printer.Model != "" && matchesBootFirmware(daemon.printer.Firmware, info.Firmware) {
+		return
 	}
 	daemon.printer = info
 }
